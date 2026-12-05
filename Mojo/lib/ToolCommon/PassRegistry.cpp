@@ -51,6 +51,7 @@ void KGEN::registerDefaultKGENPasses(const std::string &cacheBaseExtra) {
   KGEN::registerKGENVerifierPass();
   KGEN::registerLoopUnrolling();
   KGEN::registerLowerAsyncFunctions();
+  KGEN::registerLowerFutureStateMachines();
   KGEN::registerLowerCallingConventions();
   KGEN::registerLowerClosures();
   KGEN::registerLowerControlFlow();
