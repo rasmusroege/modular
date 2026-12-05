@@ -179,6 +179,28 @@ def LowerClosures : Pass<"lower-closures", "ModuleOp"> {
 }
 
 //===----------------------------------------------------------------------===//
+// LowerFutureStateMachines
+//===----------------------------------------------------------------------===//
+
+def LowerFutureStateMachines : Pass<"lower-future-state-machines", "ModuleOp"> {
+  let summary = "Lower `async` functions marked `{future_sm}` into pull-based Future state machines.";
+  let description = [{
+    Transforms `kgen.func ... async` functions carrying the `future_sm` unit
+    attribute into zero-allocation, value-typed Rust-style Future state machines:
+    an `_init` constructor returning the flat state struct by value, a `_poll`
+    method returning `Poll[T]` (`!kgen.struct<(i1, T)>`), and a `_drop`
+    cancellation hook.
+  }];
+
+  let dependentDialects = [
+    "POPDialect",
+    "KGENDialect",
+    "mlir::index::IndexDialect",
+    "mlir::ub::UBDialect",
+  ];
+}
+
+//===----------------------------------------------------------------------===//
 // LowerAsyncFunctions
 //===----------------------------------------------------------------------===//
 
