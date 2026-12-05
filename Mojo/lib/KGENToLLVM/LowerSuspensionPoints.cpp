@@ -58,8 +58,10 @@ static bool canHoistToResumeEntry(Operation *op) {
 }
 
 struct BuildContext {
-  BuildContext(LLVMBuilder &builder, Type continuationType)
-      : builder(builder), continuationType(continuationType) {}
+  BuildContext(LLVMBuilder &builder, Type continuationType,
+               bool isFuturePoll = false, Type pollReturnType = {})
+      : builder(builder), continuationType(continuationType),
+        isFuturePoll(isFuturePoll), pollReturnType(pollReturnType) {}
 
   Value getContinuationField(Value operand, AsyncContinuationField fieldIndex) {
     Type type;
@@ -87,6 +89,8 @@ struct BuildContext {
   SmallVector<Block *> blockList;
   SmallVector<int32_t> resumeValues;
   Type continuationType;
+  bool isFuturePoll;
+  Type pollReturnType;
 };
 
 static void addSuspensionPoint(SuspendOp suspend, BuildContext &buildContext) {
@@ -108,7 +112,19 @@ static void addSuspensionPoint(SuspendOp suspend, BuildContext &buildContext) {
         buildContext.builder.setInsertionPoint(currentOp);
         // Suspension points are lowered inside llvm.func after KGEN→LLVM, so
         // emit llvm.return (not hlcf.return).
-        ReturnOp::create(buildContext.builder, ValueRange({}));
+        if (buildContext.isFuturePoll && buildContext.pollReturnType &&
+            !isa<LLVMVoidType>(buildContext.pollReturnType)) {
+          Value pending =
+              UndefOp::create(buildContext.builder, buildContext.pollReturnType);
+          Value falseVal = ConstantOp::create(
+              buildContext.builder, buildContext.builder.getI1Type(),
+              buildContext.builder.getBoolAttr(false));
+          pending = InsertValueOp::create(buildContext.builder, pending,
+                                          falseVal, ArrayRef<int64_t>{0});
+          ReturnOp::create(buildContext.builder, ValueRange{pending});
+        } else {
+          ReturnOp::create(buildContext.builder, ValueRange({}));
+        }
         currentOp->erase();
         buildContext.builder.restoreInsertionPoint(savePoint);
         break;
@@ -152,7 +168,10 @@ static LogicalResult lowerSuspensionPoints(LLVMFuncOp funcOp,
   // Find all suspension points. Create a new block for each suspension point.
   // The resume switch reads each suspend's state number, so a suspend that
   // reached here unnumbered is an error rather than a crash.
-  BuildContext buildContext(b, coroType.getValue());
+  bool isFuturePoll = funcOp->hasAttr("futurePoll");
+  Type pollReturnType = funcOp.getFunctionType().getReturnType();
+  BuildContext buildContext(b, coroType.getValue(), isFuturePoll,
+                            pollReturnType);
   SmallVector<Block *> exitPaths;
   bool missingState = false;
   Block *block = &funcOp.getBody().front();
@@ -185,16 +204,27 @@ static LogicalResult lowerSuspensionPoints(LLVMFuncOp funcOp,
     return failure();
 
   bool hasSuspensionPoints = !buildContext.blockList.empty();
-  if (hasSuspensionPoints) {
+  if (hasSuspensionPoints || isFuturePoll) {
     // Create the initial switch to direct to the correct resume point.
     Block &initialBlock = funcOp.getBody().front();
     Block *controlBlock =
         b.createBlock(&funcOp.getRegion(), funcOp->getRegion(0).begin());
     for (Value arg : initialBlock.getArguments())
       controlBlock->addArgument(arg.getType(), arg.getLoc());
-    initialBlock.getArgument(0).replaceAllUsesWith(
-        controlBlock->getArgument(0));
-    initialBlock.eraseArgument(0);
+    for (unsigned i = 0; i < initialBlock.getNumArguments(); ++i)
+      initialBlock.getArgument(i).replaceAllUsesWith(
+          controlBlock->getArgument(i));
+    while (initialBlock.getNumArguments() > 0)
+      initialBlock.eraseArgument(0);
+
+    Block *defaultDest = &initialBlock;
+    if (isFuturePoll) {
+      Block *trapBlock = b.createBlock(&funcOp.getRegion());
+      b.setInsertionPointToStart(trapBlock);
+      mlir::LLVM::Trap::create(b);
+      mlir::LLVM::UnreachableOp::create(b);
+      defaultDest = trapBlock;
+    }
 
     b.setInsertionPoint(controlBlock, controlBlock->begin());
     Value state = buildContext.getContinuationField(
@@ -204,7 +234,7 @@ static LogicalResult lowerSuspensionPoints(LLVMFuncOp funcOp,
     SmallVector<ValueRange> operands(buildContext.blockList.size());
     SwitchOp::create(
         b, state,
-        /*defaultDestination=*/&initialBlock,
+        /*defaultDestination=*/defaultDest,
         /*defaultOperands=*/ValueRange(),
         /*caseValues=*/
         DenseIntElementsAttr::get(
@@ -238,6 +268,9 @@ static LogicalResult lowerSuspensionPoints(LLVMFuncOp funcOp,
       }
     }
   }
+
+  if (isFuturePoll)
+    return success();
 
   // Invoke callback in final block before return.
   Type ptrType = LLVMPointerType::get(buildContext.builder.getContext());

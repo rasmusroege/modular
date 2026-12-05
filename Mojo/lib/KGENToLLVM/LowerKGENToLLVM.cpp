@@ -777,6 +777,9 @@ public:
           typeConverter->convertType(func.getCoroutineType().value());
       funcOp->setAttr(func.getCoroutineTypeAttrName(), TypeAttr::get(coroType));
     }
+    if (func->hasAttr("futurePoll")) {
+      funcOp->setAttr("futurePoll", UnitAttr::get(func.getContext()));
+    }
 
     if (func.isConvergent())
       funcOp.setConvergent(true);
