@@ -1017,6 +1017,11 @@ LogicalResult FnSigDecorators::applyOne(ExprNode *decorator) {
            "like '{var x}' instead";
   } else if (spelling == "__llvm_metadata") {
     applyLLVMMetadata(decorator->getLoc(), callNode);
+  } else if (spelling == "__future") {
+    applyArgumentless(spelling, callNode, [&]() {
+      fnAttributes.push_back(StringAttr::get(getContext(), "future_sm"));
+      fnAttributes.push_back(UnitAttr::get(getContext()));
+    });
   } else if (spelling == "__llvm_arg_metadata") {
     applyLLVMArgMetadata(decorator->getLoc(), callNode);
   } else {

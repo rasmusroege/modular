@@ -18,6 +18,7 @@
 #include "MojoUtils.h"
 
 #include "IREmitter.h"
+#include "Mojo/MojoParser/DeclResolver.h"
 #include "Mojo/HLCFDialect/HLCFOps.h"
 #include "Mojo/KGENDialect/KGENOps.h"
 #include "Mojo/KGENDialect/ParameterReplacer.h"
@@ -92,11 +93,16 @@ ASTType LIT::specializeStruct(const ParamBindings &bindings,
 }
 
 ASTType LIT::getBoundCoroutineType(ASTDecl &declScope, const ExprNode *expr,
-                                   FnTypeGeneratorType sig, TypedAttr origin) {
+                                   FnTypeGeneratorType sig, TypedAttr origin,
+                                   bool isFutureSM) {
   auto &shared = declScope.getShared();
   SMLoc loc = expr->getLoc();
-  ASTDecl *decl = sig.isThrows() ? shared.getBuiltinRaisingCoroutineType(loc)
-                                 : shared.getBuiltinCoroutineType(loc);
+  ASTDecl *decl = isFutureSM
+                      ? (sig.isThrows()
+                             ? shared.getBuiltinRaisingAsyncFutureType(loc)
+                             : shared.getBuiltinAsyncFutureType(loc))
+                  : sig.isThrows() ? shared.getBuiltinRaisingCoroutineType(loc)
+                                   : shared.getBuiltinCoroutineType(loc);
   if (!decl) {
     shared.emitError(loc,
                      "internal error: could not find builtin 'Coroutine' type");
@@ -124,8 +130,27 @@ CValue LIT::materializeAsyncCallAsCoroutine(IREmitter &emitter,
           operandTypes, call.getCalleeType().getBody().getCaptureOrigins());
   auto argumentsOrigin = OriginSetAttr::get(call.getContext(), origins);
 
-  ASTType coroutineType =
-      getBoundCoroutineType(emitter.getDeclScope(), expr, sig, argumentsOrigin);
+  // Detect `@__future` callees (`future_sm` in fnAttrs) so they materialize as
+  // `std.futures.AsyncFuture[T, origins]` (conforming to `Future`) instead of
+  // legacy `Coroutine[T, origins]`.
+  bool isFutureSM = false;
+  if (auto symbol = FuncSymbolGenerator::dynCast(call.getCallee())) {
+    if (auto *calleeDecl =
+            emitter.getDeclResolver().getDeclForFuncSymbol(symbol.getSymbol())) {
+      if (auto fnAttrs = calleeDecl->getOp().getFnAttrsAttr()) {
+        for (Attribute a : fnAttrs) {
+          if (auto s = dyn_cast<StringAttr>(a);
+              s && s.getValue() == "future_sm") {
+            isFutureSM = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  ASTType coroutineType = getBoundCoroutineType(
+      emitter.getDeclScope(), expr, sig, argumentsOrigin, isFutureSM);
   if (!coroutineType) {
     dest.resetForError(emitter);
     return {};

@@ -564,6 +564,8 @@ public:
   /// Get a builtin type, or emit an error and return TypeCheckErrorType if
   /// invalid. These never return null.
   ASTDecl *getBuiltinCoroutineType(llvm::SMLoc loc);
+  ASTDecl *getBuiltinAsyncFutureType(llvm::SMLoc loc);
+  ASTDecl *getBuiltinRaisingAsyncFutureType(llvm::SMLoc loc);
   TraitASTDecl *getBuiltinDevicePassableTrait(llvm::SMLoc loc);
   ASTDecl *getBuiltinRaisingCoroutineType(llvm::SMLoc loc);
   ASTType getStandardCollectionType(llvm::SMLoc loc, StringRef name);

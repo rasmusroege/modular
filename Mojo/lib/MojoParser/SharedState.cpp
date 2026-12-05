@@ -1107,6 +1107,14 @@ ASTDecl *SharedState::getBuiltinCoroutineType(llvm::SMLoc loc) {
                                   loc);
 }
 
+ASTDecl *SharedState::getBuiltinAsyncFutureType(llvm::SMLoc loc) {
+  return getCachedBuiltinTypeDecl({"std", "futures"}, "AsyncFuture", loc);
+}
+
+ASTDecl *SharedState::getBuiltinRaisingAsyncFutureType(llvm::SMLoc loc) {
+  return getCachedBuiltinTypeDecl({"std", "futures"}, "RaisingAsyncFuture", loc);
+}
+
 TraitASTDecl *SharedState::getBuiltinDevicePassableTrait(llvm::SMLoc loc) {
   ModuleASTDecl &devicePassableModule =
       importModule({"std", "builtin", "device_passable"},
