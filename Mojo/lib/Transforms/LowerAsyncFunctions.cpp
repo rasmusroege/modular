@@ -1275,6 +1275,19 @@ void LowerAsyncFunctionsPass::runOnOperation() {
   Type headerType = PointerType::get(opaqueCoroutineTypes.getHeaderType());
   replacer.addReplacement([&](CoroutineType type) { return headerType; });
 
+  DenseSet<StringAttr> futureSMFuncs;
+  for (auto funcOp : module.getOps<FuncOp>()) {
+    if (!funcOp.isAsync())
+      continue;
+    bool isFuture = funcOp->hasAttr("future_sm");
+    if (!isFuture) {
+      if (auto fnAttrs = funcOp.getFnAttrsAttr())
+        isFuture = fnAttrs.contains("future_sm");
+    }
+    if (isFuture)
+      futureSMFuncs.insert(funcOp.getSymNameAttr());
+  }
+
   for (auto funcOp : module.getOps<FuncOp>()) {
 
     if (!funcOp.isAsync()) {
@@ -1283,6 +1296,8 @@ void LowerAsyncFunctionsPass::runOnOperation() {
                                             /*replaceTypes=*/true);
       funcOp.walk([&](InvokeOp coldInvoke) {
         SymbolRefAttr callee = coldInvoke.getCalleeSymbol();
+        if (futureSMFuncs.contains(callee.getLeafReference()))
+          return;
         auto maybe = temperatures.find(callee);
         if (maybe == temperatures.end())
           temperatures[callee] = Temp::Cold;
@@ -1290,6 +1305,12 @@ void LowerAsyncFunctionsPass::runOnOperation() {
           temperatures[callee] = Temp::Both;
       });
 
+      continue;
+    }
+    if (futureSMFuncs.contains(funcOp.getSymNameAttr())) {
+      replacer.recursivelyReplaceElementsIn(funcOp, /*replaceAttrs=*/true,
+                                            /*replaceLocs=*/true,
+                                            /*replaceTypes=*/true);
       continue;
     }
     // calculate the frame of the original, unmodified resume.
@@ -1346,6 +1367,8 @@ void LowerAsyncFunctionsPass::runOnOperation() {
   module.walk([&](Operation *op) {
     if (auto invokeOp = dyn_cast<InvokeOp>(op)) {
       SymbolRefAttr symbol = invokeOp.getCalleeSymbol();
+      if (futureSMFuncs.contains(symbol.getLeafReference()))
+        return;
       auto newSymbolPtr = asyncFuncToColdRampFunctions.find(symbol);
       if (newSymbolPtr != asyncFuncToColdRampFunctions.end()) {
         auto [newSymbol, continuationType] = newSymbolPtr->getSecond();

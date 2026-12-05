@@ -117,6 +117,9 @@ static void lowerAsyncExecute(FuncOp parent, CO::ExecuteOp op,
       b.getFunctionType(body.getArgumentTypes(), op.getTypes()), conventions,
       FnEffects().setAsync().setThrows(numByRefResults == 2));
   auto lifted = FuncOp::create(b, name, sig);
+  if (parent->hasAttr("future_sm") ||
+      (parent.getFnAttrsAttr() && parent.getFnAttrsAttr().contains("future_sm")))
+    lifted->setAttr("future_sm", UnitAttr::get(b.getContext()));
   lifted.getBodyRegion().takeBody(body);
 
   // Insert the function into the symbol table. Lock the symbol table, which
