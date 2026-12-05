@@ -585,6 +585,13 @@ struct Mem2RegPass : public M::KGEN::impl::Mem2RegBase<Mem2RegPass> {
 } // namespace
 
 void Mem2RegPass::runOnOperation() {
+  if (auto funcOp = dyn_cast<FuncOp>(getOperation())) {
+    if (funcOp.isAsync() &&
+        (funcOp->hasAttr("future_sm") ||
+         (funcOp.getFnAttrsAttr() &&
+          funcOp.getFnAttrsAttr().contains("future_sm"))))
+      return;
+  }
   auto &cfg = getAnalysis<HLCF::CFGAnalysis>();
   PassStats stats;
   PromotionState state;

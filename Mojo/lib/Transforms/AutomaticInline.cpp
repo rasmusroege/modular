@@ -82,12 +82,25 @@ struct AlwaysInlineGraphNode
 // AlwaysInlineGraphNodeGraph
 //===----------------------------------------------------------------------===//
 
+static bool isDeinitInsideFutureSM(KGENCallOpInterface call, FuncOp callee) {
+  StringRef name = callee.getSymName();
+  if (!name.contains("::__deinit__") && !name.contains("::__del__"))
+    return false;
+  auto parent = call->getParentOfType<FuncOp>();
+  if (!parent || !parent.isAsync())
+    return false;
+  return parent->hasAttr("future_sm") ||
+         (parent.getFnAttrsAttr() && parent.getFnAttrsAttr().contains("future_sm"));
+}
+
 struct AlwaysInlineGraph
     : CallGraphBase<AlwaysInlineGraph, AlwaysInlineGraphNode> {
   explicit AlwaysInlineGraph() : externalNode(nullptr) {}
 
   static bool shouldAddToGraph(KGENCallOpInterface call,
                                AlwaysInlineGraphNode *node) {
+    if (isDeinitInsideFutureSM(call, node->func))
+      return false;
     return !isa<CreateFuncPtrOp>(call) && isAlwaysInlineFunction(node->func);
   }
 
@@ -217,6 +230,8 @@ struct CallGraph : CallGraphBase<CallGraph, CallGraphNode> {
 
   static bool shouldAddToGraph(KGENCallOpInterface call, CallGraphNode *node) {
     ++node->numCallers;
+    if (isDeinitInsideFutureSM(call, node->func))
+      return false;
     return true;
   }
 

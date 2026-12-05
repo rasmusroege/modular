@@ -68,6 +68,12 @@ DenseSet<StringAttr> KGEN::getUsedSymbols(mlir::SymbolTableAnalysis &analysis,
               continue;
             callee->walk([&](Operation *op) {
               walker.walk(op->getAttrDictionary());
+              if (auto propAttr = op->getPropertiesAsAttribute())
+                walker.walk(propAttr);
+              if (auto cfp = dyn_cast<CreateFuncPtrOp>(op)) {
+                if (auto sym = cfp.getCalleeSymbol())
+                  chunkWalkers[chunk]->refs.push_back(sym.getLeafReference());
+              }
               // Also walk the location, because a FusedLoc<DISubprogramAttr>
               // can embed symbol references in the argument and result types
               // of its DISubroutineType.

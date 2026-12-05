@@ -716,6 +716,17 @@ struct ReplaceStack : public Replacer<ReplaceStack, POP::StackAllocationOp> {
 } // namespace
 
 void SROAPass::runOnOperation() {
+  // Preserve aggregate local allocations inside `@__future` functions so
+  // LowerFutureStateMachines can track their per-state `__deinit__` lifetimes
+  // cleanly; LLVM's own SROA still optimizes them post-lowering.
+  if (auto funcOp = dyn_cast<FuncOp>(getOperation())) {
+    if (funcOp.isAsync() &&
+        (funcOp->hasAttr("future_sm") ||
+         (funcOp.getFnAttrsAttr() &&
+          funcOp.getFnAttrsAttr().contains("future_sm"))))
+      return;
+  }
+
   OpBuilder builder{getOperation()->getContext()};
 
   SROALeafReplacer leafReplacer;

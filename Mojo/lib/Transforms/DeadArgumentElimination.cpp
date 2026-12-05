@@ -345,7 +345,7 @@ void DeadArgumentElimination::surveyFunction(FuncOp func) {
   if (liveFunctions.contains(func))
     return;
 
-  if (func.isExported() || func.isExternal()) {
+  if (func.isExported() || func.isExternal() || func.isAsync()) {
     markLive(func);
     return;
   }

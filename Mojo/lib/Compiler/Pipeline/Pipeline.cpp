@@ -270,5 +270,6 @@ void KGEN::buildLateOptPipeline(mlir::PassManager &pm,
   pm.addPass(createLowerAsyncFunctions());
   if (options.optimizationLevel >= 2)
     pm.addPass(createDeadArgumentElimination());
+  pm.addPass(createLowerFutureStateMachines());
   pm.addPass(createEliminateDeadSymbols());
 }
