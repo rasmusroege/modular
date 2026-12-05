@@ -98,7 +98,8 @@ ASTType specializeStruct(const ParamBindings &bindings, StructDeclOp structOp,
 /// function looks up the corresponding coroutine type and binds its result
 /// type.
 ASTType getBoundCoroutineType(ASTDecl &declScope, const ExprNode *expr,
-                              FnTypeGeneratorType sig, TypedAttr origin);
+                              FnTypeGeneratorType sig, TypedAttr origin,
+                              bool isFutureSM = false);
 
 /// Materialize an async call result into the corresponding `Coroutine[...]`
 /// or `RaisingCoroutine[...]` value.
