@@ -221,7 +221,11 @@ static LogicalResult lowerSuspensionPoints(LLVMFuncOp funcOp,
     if (isFuturePoll) {
       Block *trapBlock = b.createBlock(&funcOp.getRegion());
       b.setInsertionPointToStart(trapBlock);
-      mlir::LLVM::Trap::create(b);
+      auto voidTy = mlir::LLVM::LLVMVoidType::get(b.getContext());
+      mlir::LLVM::CallIntrinsicOp::create(
+          b, TypeRange{voidTy}, b.getStringAttr("llvm.trap"), ValueRange(),
+          b.getAttr<mlir::LLVM::FastmathFlagsAttr>(
+              mlir::LLVM::FastmathFlags::none));
       mlir::LLVM::UnreachableOp::create(b);
       defaultDest = trapBlock;
     }
