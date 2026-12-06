@@ -715,6 +715,11 @@ static LogicalResult lowerFutureFunction(FuncOp original,
   // Rewrite all live-across-suspend locals to store into / load from `%self`.
   FrameInterface &frame = *frameData.frame;
   SmallVector<Operation *> opsToErase;
+  DenseSet<Operation *> erasedOps;
+  auto markForErase = [&](Operation *op) {
+    if (erasedOps.insert(op).second)
+      opsToErase.push_back(op);
+  };
   SmallVector<Operation *> allOps;
   pollFunc.walk([&](Operation *op) {
     if (op != pollFunc.getOperation())
@@ -728,22 +733,24 @@ static LogicalResult lowerFutureFunction(FuncOp original,
   // StackAllocationOps with GEP into `%self` at entryBlock start so they
   // dominate all resume blocks.
   for (Operation *op : allOps) {
+    if (erasedOps.contains(op))
+      continue;
     if (auto alloc = dyn_cast<StackAllocationOp>(op)) {
       auto it = frameData.valueToIndexInFrame.find(alloc.getResult());
       if (it != frameData.valueToIndexInFrame.end()) {
-        // Erase lifetime.start / lifetime.end markers before replacing the
-        // StackAllocationOp with a struct GEP into `%self`.
+        // Defer erasing lifetime.start / lifetime.end markers until after
+        // Pass 1 & Pass 2 finish iterating `allOps` (avoids UAF on `allOps`).
         for (Operation *user :
              llvm::make_early_inc_range(alloc.getResult().getUsers())) {
           if (isa<StackAllocLifetimeStartOp, StackAllocLifetimeEndOp>(user))
-            user->erase();
+            markForErase(user);
         }
         b.setInsertionPointToStart(&entryBlock);
         Value slotPtr = getTypedSlotPtr(
             selfPtr, it->second, frameData.frameTypes[it->second]);
         gepToFrameSlot[slotPtr] = it->second;
         alloc.getResult().replaceAllUsesWith(slotPtr);
-        opsToErase.push_back(alloc);
+        markForErase(alloc);
       }
       continue;
     }
@@ -754,7 +761,7 @@ static LogicalResult lowerFutureFunction(FuncOp original,
       if (auto sym = call.getCalleeSymbol();
           sym && sym.getLeafReference().getValue().contains("__future_ctx")) {
         call.getResult(0).replaceAllUsesWith(ctxPtr);
-        opsToErase.push_back(call);
+        markForErase(call);
         continue;
       }
     }
@@ -911,7 +918,7 @@ static LogicalResult lowerFutureFunction(FuncOp original,
 
   // Second pass: reload operands whose uses cross a suspension point.
   for (Operation *op : allOps) {
-    if (!frame.isTracked(op))
+    if (erasedOps.contains(op) || !frame.isTracked(op))
       continue;
     for (OpOperand &use : op->getOpOperands()) {
       Value val = use.get();
@@ -1027,7 +1034,10 @@ static LogicalResult lowerFutureFunction(FuncOp original,
   }
 
   // Drop-flag-guarded per-local destructors in strict reverse initialization
-  // order (LIFO) — handles conditional init, loop re-init, and normal exit.
+  // order (LIFO) — only when cancelled mid-flight (`curState != doneState`).
+  // On normal completion (`curState == doneState`), Mojo's own ASAP destructor
+  // has already destroyed all non-returned locals before `ReturnOp`, and any
+  // local moved out via `return local^` must NOT be double-freed here.
   if (!trackedDeinitLocals.empty()) {
     SmallVector<const TrackedDeinitLocal *> lifoLocals;
     for (const TrackedDeinitLocal &info : trackedDeinitLocals) {
@@ -1039,42 +1049,65 @@ static LogicalResult lowerFutureFunction(FuncOp original,
       return a->initIdx > b->initIdx; // LIFO: newest initialized dropped first!
     });
 
-    auto si8ScalarTy = SIMDType::get(ctx, 1, KGENDType(KGENDType::si8));
-    Value oneSi8 =
-        ParamConstantOp::create(b, SIMDAttr::get(int64_t(1), si8ScalarTy));
-    Value zeroI8 = ParamConstantOp::create(b, b.getI8IntegerAttr(0));
+    if (!lifoLocals.empty()) {
+      Value curStateDrop = LoadOp::create(b, dropStateSlot);
+      auto si32ScalarTy = SIMDType::get(ctx, 1, KGENDType(KGENDType::si32));
+      Value curStateScalar =
+          CastFromBuiltinOp::create(b, si32ScalarTy, curStateDrop);
+      Value doneScalar =
+          ParamConstantOp::create(b, SIMDAttr::get(int64_t(doneState), si32ScalarTy));
+      Value isNotDone =
+          POP::CmpOp::create(b, KGEN::CmpPredicate::NE, curStateScalar, doneScalar);
+      auto ifNotDone = M::HLCF::IfOp::create(b, TypeRange{}, isNotDone,
+                                             /*numElifRegions=*/0u);
+      if (ifNotDone.getThenRegion().empty())
+        b.createBlock(&ifNotDone.getThenRegion());
+      b.setInsertionPointToStart(&ifNotDone.getThenRegion().front());
 
-    for (const TrackedDeinitLocal *info : lifoLocals) {
-      Value flagPtr = StructGEPOp::create(b, dropSelf, info->dropFlagFieldIdx);
-      Value flagVal = LoadOp::create(b, flagPtr);
-      Value flagScalar = CastFromBuiltinOp::create(b, si8ScalarTy, flagVal);
-      Value isLive =
-          POP::CmpOp::create(b, KGEN::CmpPredicate::EQ, flagScalar, oneSi8);
-      auto ifLive = M::HLCF::IfOp::create(b, TypeRange{}, isLive,
-                                          /*numElifRegions=*/0u);
-      if (ifLive.getThenRegion().empty())
-        b.createBlock(&ifLive.getThenRegion());
-      b.setInsertionPointToStart(&ifLive.getThenRegion().front());
-      StoreOp::create(b, zeroI8, flagPtr);
-      Value localPtr = getTypedSlotPtr(
-          dropSelf, info->rawSlot, frameData.frameTypes[info->rawSlot]);
-      Value dropArg;
-      if (info->passByValue) {
-        dropArg = LoadOp::create(b, localPtr);
-      } else {
-        dropArg = localPtr;
-        if (dropArg.getType() != info->argType)
-          dropArg = PointerBitcastOp::create(b, info->argType, dropArg);
+      auto si8ScalarTy = SIMDType::get(ctx, 1, KGENDType(KGENDType::si8));
+      Value oneSi8 =
+          ParamConstantOp::create(b, SIMDAttr::get(int64_t(1), si8ScalarTy));
+      Value zeroI8 = ParamConstantOp::create(b, b.getI8IntegerAttr(0));
+
+      for (const TrackedDeinitLocal *info : lifoLocals) {
+        Value flagPtr = StructGEPOp::create(b, dropSelf, info->dropFlagFieldIdx);
+        Value flagVal = LoadOp::create(b, flagPtr);
+        Value flagScalar = CastFromBuiltinOp::create(b, si8ScalarTy, flagVal);
+        Value isLive =
+            POP::CmpOp::create(b, KGEN::CmpPredicate::EQ, flagScalar, oneSi8);
+        auto ifLive = M::HLCF::IfOp::create(b, TypeRange{}, isLive,
+                                            /*numElifRegions=*/0u);
+        if (ifLive.getThenRegion().empty())
+          b.createBlock(&ifLive.getThenRegion());
+        b.setInsertionPointToStart(&ifLive.getThenRegion().front());
+        StoreOp::create(b, zeroI8, flagPtr);
+        Value localPtr = getTypedSlotPtr(
+            dropSelf, info->rawSlot, frameData.frameTypes[info->rawSlot]);
+        Value dropArg;
+        if (info->passByValue) {
+          dropArg = LoadOp::create(b, localPtr);
+        } else {
+          dropArg = localPtr;
+          if (dropArg.getType() != info->argType)
+            dropArg = PointerBitcastOp::create(b, info->argType, dropArg);
+        }
+        auto calleeSig = FuncType::get(ctx, {info->argType}, {});
+        auto callee = FuncSymbolGenerator::getParamLess(info->deinitSym, calleeSig);
+        CallOp::create(b, callee, ValueRange{dropArg});
+        M::HLCF::YieldOp::create(b);
+        if (ifLive.getElseRegion().empty())
+          b.createBlock(&ifLive.getElseRegion());
+        b.setInsertionPointToStart(&ifLive.getElseRegion().front());
+        M::HLCF::YieldOp::create(b);
+        b.setInsertionPointAfter(ifLive);
       }
-      auto calleeSig = FuncType::get(ctx, {info->argType}, {});
-      auto callee = FuncSymbolGenerator::getParamLess(info->deinitSym, calleeSig);
-      CallOp::create(b, callee, ValueRange{dropArg});
+
       M::HLCF::YieldOp::create(b);
-      if (ifLive.getElseRegion().empty())
-        b.createBlock(&ifLive.getElseRegion());
-      b.setInsertionPointToStart(&ifLive.getElseRegion().front());
+      if (ifNotDone.getElseRegion().empty())
+        b.createBlock(&ifNotDone.getElseRegion());
+      b.setInsertionPointToStart(&ifNotDone.getElseRegion().front());
       M::HLCF::YieldOp::create(b);
-      b.setInsertionPointAfter(ifLive);
+      b.setInsertionPointAfter(ifNotDone);
     }
   }
 

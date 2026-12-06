@@ -497,6 +497,54 @@ def test_raising_async_futures() raises:
     assert_equal(drops_cancel, 2)
 
 
+struct MovedReturnGuard(Movable):
+    var drops: MutPointer[Int64, MutUntrackedOrigin]
+    var val: Int64
+
+    def __init__(
+        out self, drops: MutPointer[Int64, MutUntrackedOrigin], val: Int64
+    ):
+        self.drops = drops
+        self.val = val
+
+    def __deinit__(deinit self):
+        self.drops[] += 1
+
+
+@__future
+__async def return_moved_local_across_suspend(
+    drops: MutPointer[Int64, MutUntrackedOrigin], take_early: Bool
+) -> MovedReturnGuard:
+    var g = MovedReturnGuard(drops, 99)
+    future_yield()
+    if take_early:
+        return g^
+    return MovedReturnGuard(drops, 100)
+
+
+def test_return_moved_local_no_double_drop() raises:
+    # 1. Early `return g^` across suspend: dropping the completed future must
+    #    NOT double-drop `g` (only dropped once when caller drops `out`).
+    var drops: Int64 = 0
+    var dp = Pointer(to=drops).unsafe_origin_cast[MutUntrackedOrigin]()
+    var fut = return_moved_local_across_suspend(dp, True)
+    var out = block_on(fut)
+    assert_equal(out.val, 99)
+    _ = fut^
+    assert_equal(drops, 0)
+    _ = out^
+    assert_equal(drops, 1)
+
+    # 2. Mid-flight cancellation before `return g^`: `g` MUST still be dropped.
+    var drops_cancel: Int64 = 0
+    var dp_c = Pointer(to=drops_cancel).unsafe_origin_cast[MutUntrackedOrigin]()
+    var ctx = Context(Waker.noop())
+    var f_cancel = return_moved_local_across_suspend(dp_c, True)
+    assert_true(f_cancel.poll(ctx).is_pending())
+    _ = f_cancel^
+    assert_equal(drops_cancel, 1)
+
+
 def main() raises:
     test_poll_move_only()
     test_waker_vtable_lifecycle()
@@ -506,4 +554,5 @@ def main() raises:
     test_local_deinit_on_cancel()
     test_drop_flags_conditional_loop_and_lifo()
     test_raising_async_futures()
+    test_return_moved_local_no_double_drop()
     print("test_futures: ALL PASSED")
