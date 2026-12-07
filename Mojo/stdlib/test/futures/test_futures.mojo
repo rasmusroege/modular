@@ -563,6 +563,11 @@ __async def _owned_guard_future(var g: MovedReturnGuard) -> Int64:
     return g.val
 
 
+@__future
+__async def _zero_suspend_owned_guard(var g: MovedReturnGuard) -> Int64:
+    return g.val
+
+
 def test_owned_var_arg_async_future() raises:
     # 1. Direct and nested __await with owned var String (both -O0 and -O2)
     var f1 = _await_owned_string()
@@ -586,6 +591,13 @@ def test_owned_var_arg_async_future() raises:
     assert_true(f_cancel.poll(ctx).is_pending())
     _ = f_cancel^
     assert_equal(drops_cancel, 1)
+
+    # 4. Dropping a 0-suspend future BEFORE polling still drops owned var arg
+    var drops_unpolled: Int64 = 0
+    var dp_u = Pointer(to=drops_unpolled).unsafe_origin_cast[MutUntrackedOrigin]()
+    var f_unpolled = _zero_suspend_owned_guard(MovedReturnGuard(dp_u, 99))
+    _ = f_unpolled^
+    assert_equal(drops_unpolled, 1)
 
 
 def main() raises:
