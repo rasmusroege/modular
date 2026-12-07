@@ -82,15 +82,21 @@ struct AlwaysInlineGraphNode
 // AlwaysInlineGraphNodeGraph
 //===----------------------------------------------------------------------===//
 
+static bool isFutureSMFunc(FuncOp fn) {
+  if (!fn || !fn.isAsync())
+    return false;
+  return fn->hasAttr("future_sm") ||
+         (fn.getFnAttrsAttr() && fn.getFnAttrsAttr().contains("future_sm"));
+}
+
 static bool isDeinitInsideFutureSM(KGENCallOpInterface call, FuncOp callee) {
+  if (isFutureSMFunc(callee))
+    return true;
   StringRef name = callee.getSymName();
   if (!name.contains("::__deinit__") && !name.contains("::__del__"))
     return false;
   auto parent = call->getParentOfType<FuncOp>();
-  if (!parent || !parent.isAsync())
-    return false;
-  return parent->hasAttr("future_sm") ||
-         (parent.getFnAttrsAttr() && parent.getFnAttrsAttr().contains("future_sm"));
+  return isFutureSMFunc(parent);
 }
 
 struct AlwaysInlineGraph

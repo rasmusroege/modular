@@ -545,6 +545,49 @@ def test_return_moved_local_no_double_drop() raises:
     assert_equal(drops_cancel, 1)
 
 
+@__future
+__async def _owned_string_future(var s: String) -> Int64:
+    future_yield()
+    return Int64(s.byte_length())
+
+
+@__future
+__async def _await_owned_string() -> Int64:
+    var s = String("hello-mojo")
+    return __await _owned_string_future(s^)
+
+
+@__future
+__async def _owned_guard_future(var g: MovedReturnGuard) -> Int64:
+    future_yield()
+    return g.val
+
+
+def test_owned_var_arg_async_future() raises:
+    # 1. Direct and nested __await with owned var String (both -O0 and -O2)
+    var f1 = _await_owned_string()
+    assert_equal(block_on(f1), 10)
+    var f2 = _owned_string_future(String("world!"))
+    assert_equal(block_on(f2), 6)
+
+    # 2. Normal completion drops owned var Deinitable guard exactly once
+    var drops_ok: Int64 = 0
+    var dp_ok = Pointer(to=drops_ok).unsafe_origin_cast[MutUntrackedOrigin]()
+    var f_ok = _owned_guard_future(MovedReturnGuard(dp_ok, 77))
+    assert_equal(block_on(f_ok), 77)
+    _ = f_ok^
+    assert_equal(drops_ok, 1)
+
+    # 3. Mid-flight cancellation drops owned var Deinitable guard via _drop
+    var drops_cancel: Int64 = 0
+    var dp_c = Pointer(to=drops_cancel).unsafe_origin_cast[MutUntrackedOrigin]()
+    var ctx = Context(Waker.noop())
+    var f_cancel = _owned_guard_future(MovedReturnGuard(dp_c, 88))
+    assert_true(f_cancel.poll(ctx).is_pending())
+    _ = f_cancel^
+    assert_equal(drops_cancel, 1)
+
+
 def main() raises:
     test_poll_move_only()
     test_waker_vtable_lifecycle()
@@ -555,4 +598,5 @@ def main() raises:
     test_drop_flags_conditional_loop_and_lifo()
     test_raising_async_futures()
     test_return_moved_local_no_double_drop()
+    test_owned_var_arg_async_future()
     print("test_futures: ALL PASSED")

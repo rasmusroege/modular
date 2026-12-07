@@ -122,9 +122,23 @@ CValue LIT::materializeAsyncCallAsCoroutine(IREmitter &emitter,
                                             FnTypeGeneratorType sig,
                                             ExprDest &dest) {
   // Collect any origins uttered in any operands or the capture set.
+  // For owned-in-memory (`var`) arguments, ownership transfers into the async
+  // frame so the outer reference origin (the caller's moved-from slot) is NOT
+  // borrowed by the returned Future — only any origins inside the pointee type.
   SmallVector<Type> operandTypes;
-  for (Value value : call.getOperands())
-    operandTypes.push_back(value.getType());
+  auto argConvs = sig.getArgConventions();
+  for (auto [idx, value] : llvm::enumerate(call.getOperands())) {
+    Type ty = value.getType();
+    if (idx < argConvs.size() &&
+        (argConvs[idx] == ArgConvention::OwnedMem ||
+         argConvs[idx] == ArgConvention::DeinitMem)) {
+      if (auto refTy = dyn_cast<RefType>(ty))
+        ty = refTy.getElementType();
+      else if (auto ptrTy = dyn_cast<KGEN::PointerType>(ty))
+        ty = ptrTy.getElementType();
+    }
+    operandTypes.push_back(ty);
+  }
   SmallVector<TypedAttr> origins =
       emitter.shared.cachedOriginFinder.findOriginsIn(
           operandTypes, call.getCalleeType().getBody().getCaptureOrigins());
