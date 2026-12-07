@@ -102,19 +102,71 @@ static LogicalResult lowerFutureFunction(FuncOp original,
   unsigned numSuspends = numberSuspends(original);
   unsigned doneState = numSuspends + 1;
 
-  // Detect optional ByRefResult / ByRefError arguments.
+  // Detect optional ByRefResult / ByRefError arguments and OwnedMem (`var`) args.
+  // Also detect pointer arguments destroyed by `::__deinit__`/`::__del__` inside
+  // `original` (e.g. after `LowerClosures` wraps an owned arg into an async
+  // closure with an ImmMem/Ref convention).
   int byRefResultArgIdx = -1;
   int byRefErrorArgIdx = -1;
+  DenseMap<unsigned, Type> ownedMemArgPointeeTy;
   {
     auto sig = original.getFuncTypeGenerator().getBody();
-    if (sig.hasMemoryOnlyResult() || isThrowing) {
-      for (auto [i, conv] : llvm::enumerate(sig.getArgConventions())) {
-        if (conv == ArgConvention::ByRefResult)
-          byRefResultArgIdx = static_cast<int>(i);
-        else if (conv == ArgConvention::ByRefError)
-          byRefErrorArgIdx = static_cast<int>(i);
+    for (auto [i, conv] : llvm::enumerate(sig.getArgConventions())) {
+      if (conv == ArgConvention::ByRefResult)
+        byRefResultArgIdx = static_cast<int>(i);
+      else if (conv == ArgConvention::ByRefError)
+        byRefErrorArgIdx = static_cast<int>(i);
+      else if (conv == ArgConvention::OwnedMem ||
+               conv == ArgConvention::DeinitMem) {
+        if (i < original.getNumArguments()) {
+          if (auto ptrTy = dyn_cast<PointerType>(
+                  original.getArgument(i).getType())) {
+            ownedMemArgPointeeTy[static_cast<unsigned>(i)] =
+                ptrTy.getElementType();
+          }
+        }
       }
     }
+    auto traceToArg = [&](Value v) -> std::optional<unsigned> {
+      SmallPtrSet<Operation *, 8> visited;
+      while (Operation *def = v.getDefiningOp()) {
+        if (!visited.insert(def).second)
+          break;
+        if (auto bc = dyn_cast<PointerBitcastOp>(def))
+          v = bc.getInput();
+        else
+          break;
+      }
+      if (auto ba = dyn_cast<BlockArgument>(v)) {
+        if (ba.getOwner() == original.getBody())
+          return ba.getArgNumber();
+      }
+      return std::nullopt;
+    };
+    original.walk([&](CallOp call) {
+      if (call.getNumOperands() != 1)
+        return;
+      auto sym = call.getCalleeSymbol();
+      if (!sym)
+        return;
+      StringRef name = sym.getLeafReference().getValue();
+      if (!name.contains("::__deinit__") && !name.contains("::__del__"))
+        return;
+      Value argVal = call.getOperand(0);
+      auto argIdxOpt = traceToArg(argVal);
+      if (!argIdxOpt) {
+        if (auto ld = argVal.getDefiningOp<LoadOp>())
+          argIdxOpt = traceToArg(ld.getOperand());
+      }
+      if (!argIdxOpt)
+        return;
+      unsigned idx = *argIdxOpt;
+      if (static_cast<int>(idx) == byRefResultArgIdx ||
+          static_cast<int>(idx) == byRefErrorArgIdx)
+        return;
+      if (auto ptrTy = dyn_cast<PointerType>(original.getArgument(idx).getType()))
+        ownedMemArgPointeeTy[idx] = ptrTy.getElementType();
+    });
   }
 
   // Reuse Mojo's liveness-based frame evaluator (cold: include live args).
@@ -394,11 +446,21 @@ static LogicalResult lowerFutureFunction(FuncOp original,
     FlatSymbolRefAttr deinitSym;
     Type argType;
     bool passByValue = false;
+    bool isOwnedArg = false;
     SmallVector<Operation *> initOps;
     SmallVector<CallOp> deinitCalls;
   };
   SmallVector<TrackedDeinitLocal> trackedDeinitLocals;
   DenseMap<unsigned, unsigned> rawSlotToTrackedIdx;
+
+  DenseMap<unsigned, unsigned> ownedArgIdxToSlot;
+  DenseSet<unsigned> ownedArgFrameSlots;
+  for (auto [argIdx, frameSlot] : frameData.argsInFrame) {
+    if (ownedMemArgPointeeTy.contains(argIdx)) {
+      ownedArgIdxToSlot[argIdx] = frameSlot;
+      ownedArgFrameSlots.insert(frameSlot);
+    }
+  }
 
   if (numSuspends > 0) {
     auto traceToPromotedSlot = [&](Value v) -> std::optional<unsigned> {
@@ -416,6 +478,13 @@ static LogicalResult lowerFutureFunction(FuncOp original,
           v = bc.getInput();
         } else {
           break;
+        }
+      }
+      if (auto ba = dyn_cast<BlockArgument>(v)) {
+        if (ba.getOwner() == original.getBody()) {
+          auto it = ownedArgIdxToSlot.find(ba.getArgNumber());
+          if (it != ownedArgIdxToSlot.end())
+            return it->second;
         }
       }
       return std::nullopt;
@@ -450,6 +519,10 @@ static LogicalResult lowerFutureFunction(FuncOp original,
         info.deinitSym = FlatSymbolRefAttr::get(sym.getLeafReference());
         info.argType = argVal.getType();
         info.passByValue = passByValue;
+        if (ownedArgFrameSlots.contains(rawSlot)) {
+          info.isOwnedArg = true;
+          info.initIdx = 0;
+        }
         trackedDeinitLocals.push_back(std::move(info));
       }
       trackedDeinitLocals[it->second].deinitCalls.push_back(call);
@@ -503,17 +576,26 @@ static LogicalResult lowerFutureFunction(FuncOp original,
       }
     }
 
-    // Drop any tracked local that has no recognizable init op.
+    // Drop any tracked local that has no recognizable init op (owned args
+    // are initialized at spawn/init time).
     SmallVector<TrackedDeinitLocal> filtered;
     rawSlotToTrackedIdx.clear();
     for (TrackedDeinitLocal &info : trackedDeinitLocals) {
-      if (info.initOps.empty())
+      if (!info.isOwnedArg && info.initOps.empty())
         continue;
       rawSlotToTrackedIdx[info.rawSlot] =
           static_cast<unsigned>(filtered.size());
       filtered.push_back(std::move(info));
     }
     trackedDeinitLocals = std::move(filtered);
+  }
+
+  // For OwnedMem (`var`) arguments, store the pointee value by-value inside the
+  // state machine frame (instead of a dangling pointer into the caller's stack).
+  for (auto [argIdx, frameSlot] : frameData.argsInFrame) {
+    auto it = ownedMemArgPointeeTy.find(argIdx);
+    if (it != ownedMemArgPointeeTy.end())
+      frameData.frameTypes[frameSlot] = it->second;
   }
 
   // Assign dedicated fields to non-StackAllocation frame slots (args / SSA).
@@ -527,9 +609,12 @@ static LogicalResult lowerFutureFunction(FuncOp original,
 
   // Allocate 1-byte `i8` drop flags for all tracked Deinitable locals.
   DenseSet<unsigned> dropFlagFields;
+  DenseSet<unsigned> ownedArgDropFlagFields;
   for (TrackedDeinitLocal &info : trackedDeinitLocals) {
     info.dropFlagFieldIdx = static_cast<unsigned>(stateFields.size());
     dropFlagFields.insert(info.dropFlagFieldIdx);
+    if (info.isOwnedArg)
+      ownedArgDropFlagFields.insert(info.dropFlagFieldIdx);
     stateFields.push_back(b.getI8Type());
     fieldIsUnion.push_back(false);
   }
@@ -621,9 +706,14 @@ static LogicalResult lowerFutureFunction(FuncOp original,
          ++fieldIdx) {
       auto it = fieldToArg.find(fieldIdx);
       if (it != fieldToArg.end()) {
-        initValues.push_back(initBlock->getArgument(argOffset + it->second));
+        Value argVal = initBlock->getArgument(argOffset + it->second);
+        if (ownedMemArgPointeeTy.contains(it->second))
+          argVal = LoadOp::create(b, argVal);
+        initValues.push_back(argVal);
       } else if (dropFlagFields.contains(fieldIdx)) {
-        initValues.push_back(ParamConstantOp::create(b, b.getI8IntegerAttr(0)));
+        int8_t initFlag = ownedArgDropFlagFields.contains(fieldIdx) ? 1 : 0;
+        initValues.push_back(
+            ParamConstantOp::create(b, b.getI8IntegerAttr(initFlag)));
       } else {
         initValues.push_back(ParamConstantOp::create(
             b, UninitMemAttr::get(stateFields[fieldIdx])));
@@ -696,11 +786,19 @@ static LogicalResult lowerFutureFunction(FuncOp original,
     SmallVector<OpOperand *> uses;
     for (OpOperand &u : origArg.getUses())
       uses.push_back(&u);
+    auto ownedIt = ownedMemArgPointeeTy.find(argIdx);
     for (OpOperand *u : uses) {
       b.setInsertionPoint(u->getOwner());
-      Value slotPtr = getTypedSlotPtr(selfPtr, frameSlot, origArg.getType());
-      Value loaded = LoadOp::create(b, slotPtr);
-      u->set(loaded);
+      if (ownedIt != ownedMemArgPointeeTy.end()) {
+        Value slotPtr = getTypedSlotPtr(selfPtr, frameSlot, ownedIt->second);
+        if (slotPtr.getType() != origArg.getType())
+          slotPtr = PointerBitcastOp::create(b, origArg.getType(), slotPtr);
+        u->set(slotPtr);
+      } else {
+        Value slotPtr = getTypedSlotPtr(selfPtr, frameSlot, origArg.getType());
+        Value loaded = LoadOp::create(b, slotPtr);
+        u->set(loaded);
+      }
     }
   }
 
@@ -1274,8 +1372,11 @@ static LogicalResult lowerFutureFunction(FuncOp original,
     StoreOp::create(b, zeroState, StructGEPOp::create(b, mem, 0));
     if (!dropFlagFields.empty()) {
       Value zeroFlag = ParamConstantOp::create(b, b.getI8IntegerAttr(0));
-      for (unsigned flagIdx : dropFlagFields)
-        StoreOp::create(b, zeroFlag, StructGEPOp::create(b, mem, flagIdx));
+      Value oneFlag = ParamConstantOp::create(b, b.getI8IntegerAttr(1));
+      for (unsigned flagIdx : dropFlagFields) {
+        Value f = ownedArgDropFlagFields.contains(flagIdx) ? oneFlag : zeroFlag;
+        StoreOp::create(b, f, StructGEPOp::create(b, mem, flagIdx));
+      }
     }
 
     // Store vtable pointers at fields 2 (CallbackFn) and 3 (ClosureState).
@@ -1296,7 +1397,10 @@ static LogicalResult lowerFutureFunction(FuncOp original,
         continue;
       Value slotPtr =
           getTypedSlotPtr(mem, frameSlot, frameData.frameTypes[frameSlot]);
-      StoreOp::create(b, spBlk->getArgument(spIt->second), slotPtr);
+      Value argVal = spBlk->getArgument(spIt->second);
+      if (ownedMemArgPointeeTy.contains(argIdx))
+        argVal = LoadOp::create(b, argVal);
+      StoreOp::create(b, argVal, slotPtr);
     }
     ReturnOp::create(b, ValueRange{mem});
 
