@@ -103,18 +103,16 @@ static LogicalResult lowerFutureFunction(FuncOp original,
   unsigned doneState = numSuspends + 1;
 
   // Detect optional ByRefResult / ByRefError arguments and OwnedMem (`var`) args.
-  // Also detect pointer arguments destroyed by `::__deinit__`/`::__del__` inside
-  // `original` (e.g. after `LowerClosures` wraps an owned arg into an async
-  // closure with an ImmMem/Ref convention).
   int byRefResultArgIdx = -1;
   int byRefErrorArgIdx = -1;
   DenseMap<unsigned, Type> ownedMemArgPointeeTy;
   {
     auto sig = original.getFuncTypeGenerator().getBody();
+    bool hasMemResult = sig.hasMemoryOnlyResult() || isThrowing;
     for (auto [i, conv] : llvm::enumerate(sig.getArgConventions())) {
-      if (conv == ArgConvention::ByRefResult)
+      if (hasMemResult && conv == ArgConvention::ByRefResult)
         byRefResultArgIdx = static_cast<int>(i);
-      else if (conv == ArgConvention::ByRefError)
+      else if (hasMemResult && conv == ArgConvention::ByRefError)
         byRefErrorArgIdx = static_cast<int>(i);
       else if (conv == ArgConvention::OwnedMem ||
                conv == ArgConvention::DeinitMem) {
@@ -127,46 +125,6 @@ static LogicalResult lowerFutureFunction(FuncOp original,
         }
       }
     }
-    auto traceToArg = [&](Value v) -> std::optional<unsigned> {
-      SmallPtrSet<Operation *, 8> visited;
-      while (Operation *def = v.getDefiningOp()) {
-        if (!visited.insert(def).second)
-          break;
-        if (auto bc = dyn_cast<PointerBitcastOp>(def))
-          v = bc.getInput();
-        else
-          break;
-      }
-      if (auto ba = dyn_cast<BlockArgument>(v)) {
-        if (ba.getOwner() == original.getBody())
-          return ba.getArgNumber();
-      }
-      return std::nullopt;
-    };
-    original.walk([&](CallOp call) {
-      if (call.getNumOperands() != 1)
-        return;
-      auto sym = call.getCalleeSymbol();
-      if (!sym)
-        return;
-      StringRef name = sym.getLeafReference().getValue();
-      if (!name.contains("::__deinit__") && !name.contains("::__del__"))
-        return;
-      Value argVal = call.getOperand(0);
-      auto argIdxOpt = traceToArg(argVal);
-      if (!argIdxOpt) {
-        if (auto ld = argVal.getDefiningOp<LoadOp>())
-          argIdxOpt = traceToArg(ld.getOperand());
-      }
-      if (!argIdxOpt)
-        return;
-      unsigned idx = *argIdxOpt;
-      if (static_cast<int>(idx) == byRefResultArgIdx ||
-          static_cast<int>(idx) == byRefErrorArgIdx)
-        return;
-      if (auto ptrTy = dyn_cast<PointerType>(original.getArgument(idx).getType()))
-        ownedMemArgPointeeTy[idx] = ptrTy.getElementType();
-    });
   }
 
   // Reuse Mojo's liveness-based frame evaluator (cold: include live args).
@@ -462,7 +420,7 @@ static LogicalResult lowerFutureFunction(FuncOp original,
     }
   }
 
-  if (numSuspends > 0) {
+  if (numSuspends > 0 || !ownedArgFrameSlots.empty()) {
     auto traceToPromotedSlot = [&](Value v) -> std::optional<unsigned> {
       SmallPtrSet<Operation *, 8> visited;
       while (Operation *def = v.getDefiningOp()) {
