@@ -57,7 +57,7 @@ def current_context() -> MutPointer[Context, MutUntrackedOrigin]:
         Pointer to the current `Context` (and its `Waker`).
     """
     return {
-        _mlir_value = __mlir_op.`pop.pointer.bitcast`[
+        kgen_pointer = __mlir_op.`pop.pointer.bitcast`[
             _type=__mlir_type[`!kgen.pointer<`, Context, `>`]
         ](__future_ctx())
     }
@@ -92,7 +92,7 @@ def __future_drop_async_future(slot: __mlir_type.`!kgen.pointer<none>`):
     var hdl_ptr = MutPointer[
         MutPointer[UInt8, MutUntrackedOrigin], MutUntrackedOrigin
     ](
-        _mlir_value=__mlir_op.`pop.pointer.bitcast`[
+        kgen_pointer=__mlir_op.`pop.pointer.bitcast`[
             _type=__mlir_type[
                 `!kgen.pointer<`, MutPointer[UInt8, MutUntrackedOrigin], `>`
             ]
@@ -537,7 +537,7 @@ struct AsyncFuture[T: Movable & Deinitable, origins: OriginSet](
     def _vtable(self) -> Pointer[_FutureVTable, MutUntrackedOrigin]:
         comptime assert size_of[_FutureVTable]() == 16
         return {
-            _mlir_value = __mlir_op.`co.get_callback_ptr`[
+            kgen_pointer = __mlir_op.`co.get_callback_ptr`[
                 _type=__mlir_type[`!kgen.pointer<`, _FutureVTable, `>`]
             ](self._handle)
         }
@@ -687,7 +687,7 @@ struct RaisingAsyncFuture[T: Movable & Deinitable, origins: OriginSet](Movable):
     def _vtable(self) -> Pointer[_RaisingFutureVTable, MutUntrackedOrigin]:
         comptime assert size_of[_RaisingFutureVTable]() == 16
         return {
-            _mlir_value = __mlir_op.`co.get_callback_ptr`[
+            kgen_pointer = __mlir_op.`co.get_callback_ptr`[
                 _type=__mlir_type[`!kgen.pointer<`, _RaisingFutureVTable, `>`]
             ](self._handle)
         }
